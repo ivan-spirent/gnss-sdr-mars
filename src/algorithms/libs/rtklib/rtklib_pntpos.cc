@@ -47,6 +47,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -66,6 +67,9 @@ struct ExternalSatTruthCache
     std::string motion_file;
     bool attempted = false;
     bool valid = false;
+    bool frame_warning_emitted = false;
+    bool receiver_sample_warning_emitted = false;
+    std::set<int> missing_prn_diagnostics;
     std::map<int, std::vector<ExternalSatTruthSample>> sat_samples;
     std::vector<ExternalSatTruthSample> receiver_samples;
 };
@@ -361,11 +365,25 @@ void apply_external_sat_truth(gtime_t time,
             return;
         }
 
+    if (!cache.frame_warning_emitted)
+        {
+            std::cerr << "External simulator-state frame/origin mapping to Mars MCMF is not defined; "
+                         "using legacy receiver-relative deltas tied to the configured initial position. "
+                         "This is not an absolute Mars-centered transform.\n";
+            cache.frame_warning_emitted = true;
+        }
+
     const double tow_s = time2gpst(time, nullptr);
     const double tolerance_s = opt->external_sat_positions_time_tolerance_s;
     ExternalSatTruthSample receiver_sample;
     if (!interpolate_external_sample(cache.receiver_samples, tow_s, tolerance_s, receiver_sample))
         {
+            if (!cache.receiver_sample_warning_emitted)
+                {
+                    std::cerr << "No external receiver-motion sample is available within " << tolerance_s
+                              << " s of GPS TOW " << tow_s << " s; external satellite states are unavailable\n";
+                    cache.receiver_sample_warning_emitted = true;
+                }
             return;
         }
 
@@ -379,12 +397,22 @@ void apply_external_sat_truth(gtime_t time,
             const auto sat_iter = cache.sat_samples.find(prn);
             if (sat_iter == cache.sat_samples.cend())
                 {
+                    if (cache.missing_prn_diagnostics.insert(prn).second)
+                        {
+                            std::cerr << "No external satellite orbit samples are available for GPS PRN "
+                                      << prn << " at GPS TOW " << tow_s << " s\n";
+                        }
                     continue;
                 }
 
             ExternalSatTruthSample sat_sample;
             if (!interpolate_external_sample(sat_iter->second, tow_s, tolerance_s, sat_sample))
                 {
+                    if (cache.missing_prn_diagnostics.insert(prn).second)
+                        {
+                            std::cerr << "No external satellite orbit sample for GPS PRN " << prn
+                                      << " within " << tolerance_s << " s of GPS TOW " << tow_s << " s\n";
+                        }
                     continue;
                 }
 

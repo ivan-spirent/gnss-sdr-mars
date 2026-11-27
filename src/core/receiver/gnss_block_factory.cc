@@ -449,11 +449,17 @@ std::unique_ptr<GNSSBlockInterface> GNSSBlockFactory::GetChannel(
 
     if (acq_ == nullptr or trk_ == nullptr or tlm_ == nullptr)
         {
+            LOG(ERROR) << "Cannot instantiate channel " << channel << " for signal " << signal
+                       << ": acquisition=" << (acq_ != nullptr)
+                       << ", tracking=" << (trk_ != nullptr)
+                       << ", telemetry decoder=" << (tlm_ != nullptr);
             return nullptr;
         }
     if (trk_->item_size() == 0)
         {
-            std::cerr << "Configuration error: " << trk_->role() << item_prop << "=" << acq_item_type << " is not defined for implementation " << trk_->implementation() << '\n';
+            LOG(ERROR) << "Cannot instantiate channel " << channel << " for signal " << signal
+                       << ": " << trk_->role() << item_prop << "=" << acq_item_type
+                       << " is not defined for implementation " << trk_->implementation();
             return nullptr;
         }
 

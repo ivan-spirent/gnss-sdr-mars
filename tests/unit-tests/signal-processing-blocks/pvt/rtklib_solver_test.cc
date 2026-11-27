@@ -25,6 +25,7 @@
 #include <boost/archive/xml_oarchive.hpp>
 #include <boost/serialization/map.hpp>
 #include <gtest/gtest.h>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -403,22 +404,16 @@ TEST(RTKLibSolverTest, test1)
     Gnss_Sdr_Supl_Client supl_client_ephemeris_;
 
     std::cout << "SUPL: Try read GPS ephemeris from XML file " << eph_xml_filename << '\n';
-    if (supl_client_ephemeris_.load_ephemeris_xml(eph_xml_filename) == true)
+    ASSERT_TRUE(supl_client_ephemeris_.load_ephemeris_xml(eph_xml_filename)) << "Could not read test ephemeris: " << eph_xml_filename;
+    ASSERT_FALSE(supl_client_ephemeris_.gps_ephemeris_map.empty()) << "Test ephemeris file contains no GPS records: " << eph_xml_filename;
+    for (auto gps_eph_iter = supl_client_ephemeris_.gps_ephemeris_map.cbegin();
+         gps_eph_iter != supl_client_ephemeris_.gps_ephemeris_map.cend();
+         ++gps_eph_iter)
         {
-            std::map<int, Gps_Ephemeris>::const_iterator gps_eph_iter;
-            for (gps_eph_iter = supl_client_ephemeris_.gps_ephemeris_map.cbegin();
-                gps_eph_iter != supl_client_ephemeris_.gps_ephemeris_map.cend();
-                gps_eph_iter++)
-                {
-                    std::cout << "SUPL: Read XML Ephemeris for GPS SV " << gps_eph_iter->first << '\n';
-                    std::shared_ptr<Gps_Ephemeris> tmp_obj = std::make_shared<Gps_Ephemeris>(gps_eph_iter->second);
-                    // update/insert new ephemeris record to the global ephemeris map
-                    d_ls_pvt->gps_ephemeris_map[gps_eph_iter->first] = *tmp_obj;
-                }
-        }
-    else
-        {
-            std::cout << "ERROR: SUPL client error reading XML\n";
+            std::cout << "SUPL: Read XML Ephemeris for GPS SV " << gps_eph_iter->first << '\n';
+            std::shared_ptr<Gps_Ephemeris> tmp_obj = std::make_shared<Gps_Ephemeris>(gps_eph_iter->second);
+            // update/insert new ephemeris record to the global ephemeris map
+            d_ls_pvt->gps_ephemeris_map[gps_eph_iter->first] = *tmp_obj;
         }
 
     // insert observables epoch
@@ -439,6 +434,7 @@ TEST(RTKLibSolverTest, test1)
     try
         {
             ifs.open(file_name.c_str(), std::ifstream::binary | std::ifstream::in);
+            ASSERT_TRUE(ifs.is_open()) << "Could not open test observations: " << file_name;
             boost::archive::xml_iarchive xml(ifs);
             gnss_synchro_map.clear();
             xml >> boost::serialization::make_nvp("GNSS-SDR_gnss_synchro_map", gnss_synchro_map);
@@ -446,79 +442,72 @@ TEST(RTKLibSolverTest, test1)
         }
     catch (std::exception& e)
         {
-            std::cout << e.what() << "File: " << file_name;
+            FAIL() << "Could not deserialize test observations from " << file_name << ": " << e.what();
         }
     ifs.close();
+    ASSERT_FALSE(gnss_synchro_map.empty()) << "Test observation file contains no observations: " << file_name;
 
     // solve
-    bool pvt_valid = false;
-    if (d_ls_pvt->get_PVT(gnss_synchro_map, false))
-        {
-            // DEBUG MESSAGE: Display position in console output
-            if (d_ls_pvt->is_valid_position())
-                {
-                    std::streamsize ss = std::cout.precision();  // save current precision
-                    std::cout.setf(std::ios::fixed, std::ios::floatfield);
+    ASSERT_TRUE(d_ls_pvt->get_PVT(gnss_synchro_map, false)) << "RTKLIB did not produce a solution from the test observations";
+    ASSERT_TRUE(d_ls_pvt->is_valid_position()) << "RTKLIB solution position is invalid";
+    // DEBUG MESSAGE: Display position in console output
+    std::streamsize ss = std::cout.precision();  // save current precision
+    std::cout.setf(std::ios::fixed, std::ios::floatfield);
 
-                    auto facet = new boost::posix_time::time_facet("%Y-%b-%d %H:%M:%S.%f %z");
-                    std::cout.imbue(std::locale(std::cout.getloc(), facet));
+    auto facet = new boost::posix_time::time_facet("%Y-%b-%d %H:%M:%S.%f %z");
+    std::cout.imbue(std::locale(std::cout.getloc(), facet));
 
-                    std::cout << "Position at " << d_ls_pvt->get_position_UTC_time()
-                              << " UTC using " << d_ls_pvt->get_num_valid_observations()
-                              << std::fixed << std::setprecision(9)
-                              << " observations is Lat = " << d_ls_pvt->get_latitude() << " [deg], Long = " << d_ls_pvt->get_longitude()
-                              << std::fixed << std::setprecision(3)
-                              << " [deg], Height = " << d_ls_pvt->get_height() << " [m]\n";
-                    std::cout << std::setprecision(ss);
-                    std::cout << "RX clock offset: " << d_ls_pvt->get_time_offset_s() << "[s]\n";
+    std::cout << "Position at " << d_ls_pvt->get_position_UTC_time()
+              << " UTC using " << d_ls_pvt->get_num_valid_observations()
+              << std::fixed << std::setprecision(9)
+              << " observations is Lat = " << d_ls_pvt->get_latitude() << " [deg], Long = " << d_ls_pvt->get_longitude()
+              << std::fixed << std::setprecision(3)
+              << " [deg], Height = " << d_ls_pvt->get_height() << " [m]\n";
+    std::cout << std::setprecision(ss);
+    std::cout << "RX clock offset: " << d_ls_pvt->get_time_offset_s() << "[s]\n";
 
-                    // boost::posix_time::ptime p_time;
-                    // gtime_t rtklib_utc_time = gpst2time(adjgpsweek(d_ls_pvt->gps_ephemeris_map.cbegin()->second.i_GPS_week), d_rx_time);
-                    // p_time = boost::posix_time::from_time_t(rtklib_utc_time.time);
-                    // p_time += boost::posix_time::microseconds(round(rtklib_utc_time.sec * 1e6));
-                    // std::cout << TEXT_MAGENTA << "Observable RX time (GPST) " << boost::posix_time::to_simple_string(p_time) << TEXT_RESET << '\n';
+    // boost::posix_time::ptime p_time;
+    // gtime_t rtklib_utc_time = gpst2time(adjgpsweek(d_ls_pvt->gps_ephemeris_map.cbegin()->second.i_GPS_week), d_rx_time);
+    // p_time = boost::posix_time::from_time_t(rtklib_utc_time.time);
+    // p_time += boost::posix_time::microseconds(round(rtklib_utc_time.sec * 1e6));
+    // std::cout << TEXT_MAGENTA << "Observable RX time (GPST) " << boost::posix_time::to_simple_string(p_time) << TEXT_RESET << '\n';
 
-                    std::cout << "RTKLIB Position at RX TOW = " << gnss_synchro_map.begin()->second.RX_time
-                              << " in ECEF (X,Y,Z,t[meters]) = " << std::fixed << std::setprecision(16)
-                              << d_ls_pvt->pvt_sol.rr[0] << ","
-                              << d_ls_pvt->pvt_sol.rr[1] << ","
-                              << d_ls_pvt->pvt_sol.rr[2] << '\n';
-                    /* std::cout << "Dilution of Precision at " << boost::posix_time::to_simple_string(d_ls_pvt->get_position_UTC_time())
-                             << " UTC using "<< d_ls_pvt->get_num_valid_observations() <<" observations is HDOP = " << d_ls_pvt->get_hdop() << " VDOP = "
-                             << d_ls_pvt->get_vdop()
-                             << " GDOP = " << d_ls_pvt->get_gdop() << '\n'; */
+    std::cout << "RTKLIB Position at RX TOW = " << gnss_synchro_map.begin()->second.RX_time
+              << " in ECEF (X,Y,Z,t[meters]) = " << std::fixed << std::setprecision(16)
+              << d_ls_pvt->pvt_sol.rr[0] << ","
+              << d_ls_pvt->pvt_sol.rr[1] << ","
+              << d_ls_pvt->pvt_sol.rr[2] << '\n';
+    /* std::cout << "Dilution of Precision at " << boost::posix_time::to_simple_string(d_ls_pvt->get_position_UTC_time())
+             << " UTC using "<< d_ls_pvt->get_num_valid_observations() <<" observations is HDOP = " << d_ls_pvt->get_hdop() << " VDOP = "
+             << d_ls_pvt->get_vdop()
+             << " GDOP = " << d_ls_pvt->get_gdop() << '\n'; */
 
-                    // todo: check here the positioning error against the reference position generated with gnss-sim
-                    // reference position on in WGS84: Lat (deg), Long (deg) , H (m): 30.286502,120.032669,100
-                    arma::vec LLH = {30.286502, 120.032669, 100};  // ref position for this scenario
+    // todo: check here the positioning error against the reference position generated with gnss-sim
+    // reference position on in WGS84: Lat (deg), Long (deg) , H (m): 30.286502,120.032669,100
+    arma::vec LLH = {30.286502, 120.032669, 100};  // ref position for this scenario
 
-                    double error_LLH_m = great_circle_distance(LLH(0), LLH(1), d_ls_pvt->get_latitude(), d_ls_pvt->get_longitude());
-                    std::cout << "Lat, Long, H error: " << d_ls_pvt->get_latitude() - LLH(0)
-                              << "," << d_ls_pvt->get_longitude() - LLH(1)
-                              << "," << d_ls_pvt->get_height() - LLH(2) << " [deg,deg,meters]\n";
+    double error_LLH_m = great_circle_distance(LLH(0), LLH(1), d_ls_pvt->get_latitude(), d_ls_pvt->get_longitude());
+    std::cout << "Lat, Long, H error: " << d_ls_pvt->get_latitude() - LLH(0)
+              << "," << d_ls_pvt->get_longitude() - LLH(1)
+              << "," << d_ls_pvt->get_height() - LLH(2) << " [deg,deg,meters]\n";
 
-                    std::cout << "Haversine Great Circle error LLH distance: " << error_LLH_m << " [meters]\n";
+    std::cout << "Haversine Great Circle error LLH distance: " << error_LLH_m << " [meters]\n";
 
-                    arma::vec v_eb_n = {0.0, 0.0, 0.0};
-                    arma::vec true_r_eb_e;
-                    arma::vec true_v_eb_e;
-                    pv_Geo_to_ECEF(degtorad(LLH(0)), degtorad(LLH(1)), LLH(2), v_eb_n, true_r_eb_e, true_v_eb_e);
+    arma::vec v_eb_n = {0.0, 0.0, 0.0};
+    arma::vec true_r_eb_e;
+    arma::vec true_v_eb_e;
+    pv_Geo_to_ECEF(degtorad(LLH(0)), degtorad(LLH(1)), LLH(2), v_eb_n, true_r_eb_e, true_v_eb_e);
 
-                    arma::vec measured_r_eb_e = {d_ls_pvt->pvt_sol.rr[0], d_ls_pvt->pvt_sol.rr[1], d_ls_pvt->pvt_sol.rr[2]};
+    arma::vec measured_r_eb_e = {d_ls_pvt->pvt_sol.rr[0], d_ls_pvt->pvt_sol.rr[1], d_ls_pvt->pvt_sol.rr[2]};
 
-                    arma::vec error_r_eb_e = measured_r_eb_e - true_r_eb_e;
+    arma::vec error_r_eb_e = measured_r_eb_e - true_r_eb_e;
 
-                    std::cout << "ECEF position error vector: " << error_r_eb_e << " [meters]\n";
+    std::cout << "ECEF position error vector: " << error_r_eb_e << " [meters]\n";
 
-                    double error_3d_m = arma::norm(error_r_eb_e, 2);
+    double error_3d_m = arma::norm(error_r_eb_e, 2);
 
-                    std::cout << "3D positioning error: " << error_3d_m << " [meters]\n";
+    std::cout << "3D positioning error: " << error_3d_m << " [meters]\n";
 
-                    // check results against the test tolerance
-                    ASSERT_LT(error_3d_m, 0.2);
-                    pvt_valid = true;
-                }
-        }
-
-    EXPECT_EQ(true, pvt_valid);
+    // check results against the test tolerance
+    ASSERT_LT(error_3d_m, 0.2);
 }

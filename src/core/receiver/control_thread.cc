@@ -383,7 +383,8 @@ int ControlThread::run()
     if (!flowgraph_)
         {
             print_help_at_exit();
-            return 0;
+            LOG(ERROR) << "Unable to start receiver: flowgraph was not created";
+            return 1;
         }
     try
         {
@@ -392,7 +393,7 @@ int ControlThread::run()
     catch (const std::exception &e)
         {
             LOG(ERROR) << e.what();
-            return 0;
+            return 1;
         }
     if (flowgraph_->connected())
         {
@@ -400,7 +401,8 @@ int ControlThread::run()
         }
     else
         {
-            return 0;
+            LOG(ERROR) << "Unable to start receiver: flowgraph did not connect";
+            return 1;
         }
     // Start the flowgraph
     flowgraph_->start();
@@ -410,7 +412,8 @@ int ControlThread::run()
         }
     else
         {
-            return 0;
+            LOG(ERROR) << "Unable to start receiver: flowgraph did not start";
+            return 1;
         }
 
     // launch GNSS assistance process AFTER the flowgraph is running because the GNU Radio asynchronous queues must be already running to transport msgs
