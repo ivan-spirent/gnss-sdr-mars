@@ -1,16 +1,14 @@
 /*!
  * \file volk_gnsssdr_32f_xn_high_dynamics_resampler_32f_xn.h
- * \brief VOLK_GNSSSDR kernel: Resamples 1 complex 32-bit float vectors using zero hold resample algorithm
- * and produces the delayed replicas by copying and rotating the resulting resampled signal.
+ * \brief VOLK_GNSSSDR kernel: Resamples multiple real 32-bit float code replicas using zero-order hold.
  * \authors <ul>
  *          <li> Cillian O'Driscoll, 2017. cillian.odirscoll(at)gmail.com
  *          <li> Javier Arribas, 2018. javiarribas(at)gmail.com
  *          </ul>
  *
- * VOLK_GNSSSDR kernel that resamples N 32-bit float vectors using zero hold resample algorithm.
- * It is optimized to resample a single GNSS local code signal replica into 1 vector fractional-resampled and fractional-delayed
- * and produces the delayed replicas by copying and rotating the resulting resampled signal.
- * (i.e. it creates the Early, Prompt, and Late code replicas)
+ * VOLK_GNSSSDR kernel that generates each code replica at its requested fractional-chip offset
+ * along a shared per-sample phase trajectory. It is optimized for the Early, Prompt, and Late
+ * replicas used by GNSS tracking correlators.
  *
  * -----------------------------------------------------------------------------
  *
@@ -54,42 +52,76 @@
 #define INCLUDED_volk_gnsssdr_32f_xn_high_dynamics_resampler_32f_xn_H
 
 #include <volk_gnsssdr/volk_gnsssdr_common.h>
-#include <volk_gnsssdr/volk_gnsssdr_complex.h>
-#include <assert.h>
 #include <math.h>
 #include <stdint.h> /* int64_t */
-#include <stdio.h>
-#include <stdlib.h> /* abs */
 
 
-#ifdef LV_HAVE_GENERIC
-
-static inline void volk_gnsssdr_32f_xn_high_dynamics_resampler_32f_xn_generic(float** result, const float* local_code, float rem_code_phase_chips, float code_phase_step_chips, float code_phase_rate_step_chips, float* shifts_chips, unsigned int code_length_chips, int num_out_vectors, unsigned int num_points)
+static inline float volk_gnsssdr_32f_xn_high_dynamics_resampler_code_phase(unsigned int n,
+    float rem_code_phase_chips,
+    float code_phase_step_chips,
+    float code_phase_rate_step_chips,
+    float shift_chips)
 {
-    int local_code_chip_index;
-    int current_correlator_tap;
-    unsigned int n;
-    // first correlator
-    for (n = 0; n < num_points; n++)
-        {
-            // resample code for first tap
-            local_code_chip_index = (int)floor(code_phase_step_chips * (float)n + code_phase_rate_step_chips * (float)(n * n) + shifts_chips[0] - rem_code_phase_chips);
-            // Take into account that in multitap correlators, the shifts can be negative!
-            if (local_code_chip_index < 0) local_code_chip_index += (int)code_length_chips * (abs(local_code_chip_index) / code_length_chips + 1);
-            local_code_chip_index = local_code_chip_index % code_length_chips;
-            result[0][n] = local_code[local_code_chip_index];
-        }
+    const float sample_index = (float)n;
+    const float squared_sample_index = sample_index * sample_index;
+    return code_phase_step_chips * sample_index +
+           code_phase_rate_step_chips * squared_sample_index +
+           shift_chips - rem_code_phase_chips;
+}
 
-    // adjacent correlators
-    unsigned int shift_samples = 0;
-    for (current_correlator_tap = 1; current_correlator_tap < num_out_vectors; current_correlator_tap++)
+
+static inline unsigned int volk_gnsssdr_32f_xn_high_dynamics_resampler_code_index(float code_phase_chips, unsigned int code_length_chips)
+{
+    const int64_t chip_index = (int64_t)floorf(code_phase_chips);
+    const int64_t code_length = (int64_t)code_length_chips;
+    int64_t wrapped_index = chip_index % code_length;
+    if (wrapped_index < 0)
         {
-            shift_samples += (int)round((shifts_chips[current_correlator_tap] - shifts_chips[current_correlator_tap - 1]) / code_phase_step_chips);
-            memcpy(&result[current_correlator_tap][0], &result[0][shift_samples], (num_points - shift_samples) * sizeof(float));
-            memcpy(&result[current_correlator_tap][num_points - shift_samples], &result[0][0], shift_samples * sizeof(float));
+            wrapped_index += code_length;
+        }
+    return (unsigned int)wrapped_index;
+}
+
+
+static inline void volk_gnsssdr_32f_xn_high_dynamics_resampler_resample_tap(float* result,
+    const float* local_code,
+    float rem_code_phase_chips,
+    float code_phase_step_chips,
+    float code_phase_rate_step_chips,
+    float shift_chips,
+    unsigned int code_length_chips,
+    unsigned int first_sample,
+    unsigned int num_points)
+{
+    for (unsigned int n = first_sample; n < num_points; ++n)
+        {
+            const float code_phase_chips = volk_gnsssdr_32f_xn_high_dynamics_resampler_code_phase(n,
+                rem_code_phase_chips,
+                code_phase_step_chips,
+                code_phase_rate_step_chips,
+                shift_chips);
+            const unsigned int code_index = volk_gnsssdr_32f_xn_high_dynamics_resampler_code_index(code_phase_chips, code_length_chips);
+            result[n] = local_code[code_index];
         }
 }
 
+
+#ifdef LV_HAVE_GENERIC
+static inline void volk_gnsssdr_32f_xn_high_dynamics_resampler_32f_xn_generic(float** result, const float* local_code, float rem_code_phase_chips, float code_phase_step_chips, float code_phase_rate_step_chips, float* shifts_chips, unsigned int code_length_chips, int num_out_vectors, unsigned int num_points)
+{
+    for (int tap = 0; tap < num_out_vectors; ++tap)
+        {
+            volk_gnsssdr_32f_xn_high_dynamics_resampler_resample_tap(result[tap],
+                local_code,
+                rem_code_phase_chips,
+                code_phase_step_chips,
+                code_phase_rate_step_chips,
+                shifts_chips[tap],
+                code_length_chips,
+                0,
+                num_points);
+        }
+}
 #endif /*LV_HAVE_GENERIC*/
 
 
@@ -97,507 +129,191 @@ static inline void volk_gnsssdr_32f_xn_high_dynamics_resampler_32f_xn_generic(fl
 #include <pmmintrin.h>
 static inline void volk_gnsssdr_32f_xn_high_dynamics_resampler_32f_xn_a_sse3(float** result, const float* local_code, float rem_code_phase_chips, float code_phase_step_chips, float code_phase_rate_step_chips, float* shifts_chips, unsigned int code_length_chips, int num_out_vectors, unsigned int num_points)
 {
-    float** _result = result;
-    const unsigned int quarterPoints = num_points / 4;
-    //    int current_correlator_tap;
-    unsigned int n;
-    unsigned int k;
-    int current_correlator_tap;
+    const unsigned int vector_points = num_points / 4 * 4;
     const __m128 ones = _mm_set1_ps(1.0f);
     const __m128 fours = _mm_set1_ps(4.0f);
-    const __m128 rem_code_phase_chips_reg = _mm_set_ps1(rem_code_phase_chips);
-    const __m128 code_phase_step_chips_reg = _mm_set_ps1(code_phase_step_chips);
-    const __m128 code_phase_rate_step_chips_reg = _mm_set_ps1(code_phase_rate_step_chips);
+    const __m128 rem = _mm_set1_ps(rem_code_phase_chips);
+    const __m128 step = _mm_set1_ps(code_phase_step_chips);
+    const __m128 rate = _mm_set1_ps(code_phase_rate_step_chips);
+    const __m128 code_length = _mm_set1_ps((float)code_length_chips);
+    const __m128 zeros = _mm_setzero_ps();
+    const __m128 first_indices = _mm_set_ps(3.0f, 2.0f, 1.0f, 0.0f);
+    __VOLK_ATTR_ALIGNED(16) int code_indices[4];
 
-    __VOLK_ATTR_ALIGNED(16)
-    int local_code_chip_index[4];
-    int local_code_chip_index_;
-    const __m128i zeros = _mm_setzero_si128();
-    const __m128 code_length_chips_reg_f = _mm_set_ps1((float)code_length_chips);
-    const __m128i code_length_chips_reg_i = _mm_set1_epi32((int)code_length_chips);
-    __m128i local_code_chip_index_reg, aux_i, negatives, i;
-    __m128 aux, aux2, aux3, indexnn, shifts_chips_reg, fi, igx, j, c, cTrunc, base;
-    __m128 indexn = _mm_set_ps(3.0f, 2.0f, 1.0f, 0.0f);
-
-    shifts_chips_reg = _mm_set_ps1((float)shifts_chips[0]);
-    aux2 = _mm_sub_ps(shifts_chips_reg, rem_code_phase_chips_reg);
-
-    for (n = 0; n < quarterPoints; n++)
+    for (int tap = 0; tap < num_out_vectors; ++tap)
         {
-            aux = _mm_mul_ps(code_phase_step_chips_reg, indexn);
-            indexnn = _mm_mul_ps(indexn, indexn);
-            aux3 = _mm_mul_ps(code_phase_rate_step_chips_reg, indexnn);
-            aux = _mm_add_ps(aux, aux3);
-            aux = _mm_add_ps(aux, aux2);
-            // floor
-            i = _mm_cvttps_epi32(aux);
-            fi = _mm_cvtepi32_ps(i);
-            igx = _mm_cmpgt_ps(fi, aux);
-            j = _mm_and_ps(igx, ones);
-            aux = _mm_sub_ps(fi, j);
-
-            // Correct negative shift
-            c = _mm_div_ps(aux, code_length_chips_reg_f);
-            aux3 = _mm_add_ps(c, ones);
-            i = _mm_cvttps_epi32(aux3);
-            cTrunc = _mm_cvtepi32_ps(i);
-            base = _mm_mul_ps(cTrunc, code_length_chips_reg_f);
-            local_code_chip_index_reg = _mm_cvtps_epi32(_mm_sub_ps(aux, base));
-            negatives = _mm_cmplt_epi32(local_code_chip_index_reg, zeros);
-            aux_i = _mm_and_si128(code_length_chips_reg_i, negatives);
-            local_code_chip_index_reg = _mm_add_epi32(local_code_chip_index_reg, aux_i);
-
-            _mm_store_si128((__m128i*)local_code_chip_index, local_code_chip_index_reg);
-
-            for (k = 0; k < 4; ++k)
+            const __m128 shift = _mm_set1_ps(shifts_chips[tap]);
+            __m128 sample_indices = first_indices;
+            for (unsigned int n = 0; n < vector_points; n += 4)
                 {
-                    _result[0][n * 4 + k] = local_code[local_code_chip_index[k]];
+                    __m128 phase = _mm_mul_ps(step, sample_indices);
+                    phase = _mm_add_ps(phase, _mm_mul_ps(rate, _mm_mul_ps(sample_indices, sample_indices)));
+                    phase = _mm_add_ps(phase, shift);
+                    phase = _mm_sub_ps(phase, rem);
+
+                    // Floor the phase using SSE3 instructions, then use floor division
+                    // to wrap into [0, code_length_chips) even for multiple negative periods.
+                    const __m128 phase_truncated = _mm_cvtepi32_ps(_mm_cvttps_epi32(phase));
+                    const __m128 phase_rounds_down = _mm_cmpgt_ps(phase_truncated, phase);
+                    phase = _mm_sub_ps(phase_truncated, _mm_and_ps(phase_rounds_down, ones));
+                    const __m128 quotient = _mm_div_ps(phase, code_length);
+                    const __m128 quotient_truncated = _mm_cvtepi32_ps(_mm_cvttps_epi32(quotient));
+                    const __m128 quotient_rounds_down = _mm_cmpgt_ps(quotient_truncated, quotient);
+                    const __m128 quotient_floor = _mm_sub_ps(quotient_truncated, _mm_and_ps(quotient_rounds_down, ones));
+                    phase = _mm_sub_ps(phase, _mm_mul_ps(quotient_floor, code_length));
+                    phase = _mm_sub_ps(phase, _mm_and_ps(_mm_cmpge_ps(phase, code_length), code_length));
+                    phase = _mm_add_ps(phase, _mm_and_ps(_mm_cmplt_ps(phase, zeros), code_length));
+                    _mm_store_si128((__m128i*)code_indices, _mm_cvttps_epi32(phase));
+
+                    for (unsigned int k = 0; k < 4; ++k)
+                        {
+                            result[tap][n + k] = local_code[code_indices[k]];
+                        }
+                    sample_indices = _mm_add_ps(sample_indices, fours);
                 }
-            indexn = _mm_add_ps(indexn, fours);
-        }
 
-    for (n = quarterPoints * 4; n < num_points; n++)
-        {
-            // resample code for first tap
-            local_code_chip_index_ = (int)floor(code_phase_step_chips * (float)n + code_phase_rate_step_chips * (float)(n * n) + shifts_chips[0] - rem_code_phase_chips);
-            // Take into account that in multitap correlators, the shifts can be negative!
-            if (local_code_chip_index_ < 0) local_code_chip_index_ += (int)code_length_chips * (abs(local_code_chip_index_) / code_length_chips + 1);
-            local_code_chip_index_ = local_code_chip_index_ % code_length_chips;
-            _result[0][n] = local_code[local_code_chip_index_];
-        }
-
-    // adjacent correlators
-    unsigned int shift_samples = 0;
-    for (current_correlator_tap = 1; current_correlator_tap < num_out_vectors; current_correlator_tap++)
-        {
-            shift_samples += (int)round((shifts_chips[current_correlator_tap] - shifts_chips[current_correlator_tap - 1]) / code_phase_step_chips);
-            memcpy(&_result[current_correlator_tap][0], &_result[0][shift_samples], (num_points - shift_samples) * sizeof(float));
-            memcpy(&_result[current_correlator_tap][num_points - shift_samples], &_result[0][0], shift_samples * sizeof(float));
+            volk_gnsssdr_32f_xn_high_dynamics_resampler_resample_tap(result[tap],
+                local_code,
+                rem_code_phase_chips,
+                code_phase_step_chips,
+                code_phase_rate_step_chips,
+                shifts_chips[tap],
+                code_length_chips,
+                vector_points,
+                num_points);
         }
 }
-#endif
 
+#endif /* LV_HAVE_SSE3 */
 
 #ifdef LV_HAVE_SSE3
-#include <pmmintrin.h>
 static inline void volk_gnsssdr_32f_xn_high_dynamics_resampler_32f_xn_u_sse3(float** result, const float* local_code, float rem_code_phase_chips, float code_phase_step_chips, float code_phase_rate_step_chips, float* shifts_chips, unsigned int code_length_chips, int num_out_vectors, unsigned int num_points)
 {
-    float** _result = result;
-    const unsigned int quarterPoints = num_points / 4;
-    //    int current_correlator_tap;
-    unsigned int n;
-    unsigned int k;
-    int current_correlator_tap;
-    const __m128 ones = _mm_set1_ps(1.0f);
-    const __m128 fours = _mm_set1_ps(4.0f);
-    const __m128 rem_code_phase_chips_reg = _mm_set_ps1(rem_code_phase_chips);
-    const __m128 code_phase_step_chips_reg = _mm_set_ps1(code_phase_step_chips);
-    const __m128 code_phase_rate_step_chips_reg = _mm_set_ps1(code_phase_rate_step_chips);
-
-    __VOLK_ATTR_ALIGNED(16)
-    int local_code_chip_index[4];
-    int local_code_chip_index_;
-    const __m128i zeros = _mm_setzero_si128();
-    const __m128 code_length_chips_reg_f = _mm_set_ps1((float)code_length_chips);
-    const __m128i code_length_chips_reg_i = _mm_set1_epi32((int)code_length_chips);
-    __m128i local_code_chip_index_reg, aux_i, negatives, i;
-    __m128 aux, aux2, aux3, indexnn, shifts_chips_reg, fi, igx, j, c, cTrunc, base;
-    __m128 indexn = _mm_set_ps(3.0f, 2.0f, 1.0f, 0.0f);
-
-    shifts_chips_reg = _mm_set_ps1((float)shifts_chips[0]);
-    aux2 = _mm_sub_ps(shifts_chips_reg, rem_code_phase_chips_reg);
-
-    for (n = 0; n < quarterPoints; n++)
-        {
-            aux = _mm_mul_ps(code_phase_step_chips_reg, indexn);
-            indexnn = _mm_mul_ps(indexn, indexn);
-            aux3 = _mm_mul_ps(code_phase_rate_step_chips_reg, indexnn);
-            aux = _mm_add_ps(aux, aux3);
-            aux = _mm_add_ps(aux, aux2);
-            // floor
-            i = _mm_cvttps_epi32(aux);
-            fi = _mm_cvtepi32_ps(i);
-            igx = _mm_cmpgt_ps(fi, aux);
-            j = _mm_and_ps(igx, ones);
-            aux = _mm_sub_ps(fi, j);
-
-            // Correct negative shift
-            c = _mm_div_ps(aux, code_length_chips_reg_f);
-            aux3 = _mm_add_ps(c, ones);
-            i = _mm_cvttps_epi32(aux3);
-            cTrunc = _mm_cvtepi32_ps(i);
-            base = _mm_mul_ps(cTrunc, code_length_chips_reg_f);
-            local_code_chip_index_reg = _mm_cvtps_epi32(_mm_sub_ps(aux, base));
-            negatives = _mm_cmplt_epi32(local_code_chip_index_reg, zeros);
-            aux_i = _mm_and_si128(code_length_chips_reg_i, negatives);
-            local_code_chip_index_reg = _mm_add_epi32(local_code_chip_index_reg, aux_i);
-
-            _mm_store_si128((__m128i*)local_code_chip_index, local_code_chip_index_reg);
-
-            for (k = 0; k < 4; ++k)
-                {
-                    _result[0][n * 4 + k] = local_code[local_code_chip_index[k]];
-                }
-            indexn = _mm_add_ps(indexn, fours);
-        }
-
-    for (n = quarterPoints * 4; n < num_points; n++)
-        {
-            // resample code for first tap
-            local_code_chip_index_ = (int)floor(code_phase_step_chips * (float)n + code_phase_rate_step_chips * (float)(n * n) + shifts_chips[0] - rem_code_phase_chips);
-            // Take into account that in multitap correlators, the shifts can be negative!
-            if (local_code_chip_index_ < 0) local_code_chip_index_ += (int)code_length_chips * (abs(local_code_chip_index_) / code_length_chips + 1);
-            local_code_chip_index_ = local_code_chip_index_ % code_length_chips;
-            _result[0][n] = local_code[local_code_chip_index_];
-        }
-
-    // adjacent correlators
-    unsigned int shift_samples = 0;
-    for (current_correlator_tap = 1; current_correlator_tap < num_out_vectors; current_correlator_tap++)
-        {
-            shift_samples += (int)round((shifts_chips[current_correlator_tap] - shifts_chips[current_correlator_tap - 1]) / code_phase_step_chips);
-            memcpy(&_result[current_correlator_tap][0], &_result[0][shift_samples], (num_points - shift_samples) * sizeof(float));
-            memcpy(&_result[current_correlator_tap][num_points - shift_samples], &_result[0][0], shift_samples * sizeof(float));
-        }
+    volk_gnsssdr_32f_xn_high_dynamics_resampler_32f_xn_a_sse3(result, local_code, rem_code_phase_chips, code_phase_step_chips, code_phase_rate_step_chips, shifts_chips, code_length_chips, num_out_vectors, num_points);
 }
-
-#endif
+#endif /* LV_HAVE_SSE3 */
 
 
 #ifdef LV_HAVE_SSE4_1
 #include <smmintrin.h>
 static inline void volk_gnsssdr_32f_xn_high_dynamics_resampler_32f_xn_a_sse4_1(float** result, const float* local_code, float rem_code_phase_chips, float code_phase_step_chips, float code_phase_rate_step_chips, float* shifts_chips, unsigned int code_length_chips, int num_out_vectors, unsigned int num_points)
 {
-    float** _result = result;
-    const unsigned int quarterPoints = num_points / 4;
-    //    int current_correlator_tap;
-    unsigned int n;
-    unsigned int k;
-    int current_correlator_tap;
-    const __m128 ones = _mm_set1_ps(1.0f);
+    const unsigned int vector_points = num_points / 4 * 4;
     const __m128 fours = _mm_set1_ps(4.0f);
-    const __m128 rem_code_phase_chips_reg = _mm_set_ps1(rem_code_phase_chips);
-    const __m128 code_phase_step_chips_reg = _mm_set_ps1(code_phase_step_chips);
-    const __m128 code_phase_rate_step_chips_reg = _mm_set_ps1(code_phase_rate_step_chips);
+    const __m128 rem = _mm_set1_ps(rem_code_phase_chips);
+    const __m128 step = _mm_set1_ps(code_phase_step_chips);
+    const __m128 rate = _mm_set1_ps(code_phase_rate_step_chips);
+    const __m128 code_length = _mm_set1_ps((float)code_length_chips);
+    const __m128 zeros = _mm_setzero_ps();
+    const __m128 first_indices = _mm_set_ps(3.0f, 2.0f, 1.0f, 0.0f);
+    __VOLK_ATTR_ALIGNED(16) int code_indices[4];
 
-    __VOLK_ATTR_ALIGNED(16)
-    int local_code_chip_index[4];
-    int local_code_chip_index_;
-    const __m128i zeros = _mm_setzero_si128();
-    const __m128 code_length_chips_reg_f = _mm_set_ps1((float)code_length_chips);
-    const __m128i code_length_chips_reg_i = _mm_set1_epi32((int)code_length_chips);
-    __m128i local_code_chip_index_reg, aux_i, negatives, i;
-    __m128 aux, aux2, aux3, indexnn, shifts_chips_reg, c, cTrunc, base;
-    __m128 indexn = _mm_set_ps(3.0f, 2.0f, 1.0f, 0.0f);
-
-    shifts_chips_reg = _mm_set_ps1((float)shifts_chips[0]);
-    aux2 = _mm_sub_ps(shifts_chips_reg, rem_code_phase_chips_reg);
-
-    for (n = 0; n < quarterPoints; n++)
+    for (int tap = 0; tap < num_out_vectors; ++tap)
         {
-            aux = _mm_mul_ps(code_phase_step_chips_reg, indexn);
-            indexnn = _mm_mul_ps(indexn, indexn);
-            aux3 = _mm_mul_ps(code_phase_rate_step_chips_reg, indexnn);
-            aux = _mm_add_ps(aux, aux3);
-            aux = _mm_add_ps(aux, aux2);
-            // floor
-            aux = _mm_floor_ps(aux);
-
-            // Correct negative shift
-            c = _mm_div_ps(aux, code_length_chips_reg_f);
-            aux3 = _mm_add_ps(c, ones);
-            i = _mm_cvttps_epi32(aux3);
-            cTrunc = _mm_cvtepi32_ps(i);
-            base = _mm_mul_ps(cTrunc, code_length_chips_reg_f);
-            local_code_chip_index_reg = _mm_cvtps_epi32(_mm_sub_ps(aux, base));
-            negatives = _mm_cmplt_epi32(local_code_chip_index_reg, zeros);
-            aux_i = _mm_and_si128(code_length_chips_reg_i, negatives);
-            local_code_chip_index_reg = _mm_add_epi32(local_code_chip_index_reg, aux_i);
-
-            _mm_store_si128((__m128i*)local_code_chip_index, local_code_chip_index_reg);
-
-            for (k = 0; k < 4; ++k)
+            const __m128 shift = _mm_set1_ps(shifts_chips[tap]);
+            __m128 sample_indices = first_indices;
+            for (unsigned int n = 0; n < vector_points; n += 4)
                 {
-                    _result[0][n * 4 + k] = local_code[local_code_chip_index[k]];
+                    __m128 phase = _mm_mul_ps(step, sample_indices);
+                    phase = _mm_add_ps(phase, _mm_mul_ps(rate, _mm_mul_ps(sample_indices, sample_indices)));
+                    phase = _mm_add_ps(phase, shift);
+                    phase = _mm_sub_ps(phase, rem);
+                    phase = _mm_floor_ps(phase);
+                    const __m128 quotient = _mm_floor_ps(_mm_div_ps(phase, code_length));
+                    phase = _mm_sub_ps(phase, _mm_mul_ps(quotient, code_length));
+                    phase = _mm_sub_ps(phase, _mm_and_ps(_mm_cmpge_ps(phase, code_length), code_length));
+                    phase = _mm_add_ps(phase, _mm_and_ps(_mm_cmplt_ps(phase, zeros), code_length));
+                    _mm_store_si128((__m128i*)code_indices, _mm_cvttps_epi32(phase));
+
+                    for (unsigned int k = 0; k < 4; ++k)
+                        {
+                            result[tap][n + k] = local_code[code_indices[k]];
+                        }
+                    sample_indices = _mm_add_ps(sample_indices, fours);
                 }
-            indexn = _mm_add_ps(indexn, fours);
-        }
 
-    for (n = quarterPoints * 4; n < num_points; n++)
-        {
-            // resample code for first tap
-            local_code_chip_index_ = (int)floor(code_phase_step_chips * (float)n + code_phase_rate_step_chips * (float)(n * n) + shifts_chips[0] - rem_code_phase_chips);
-            // Take into account that in multitap correlators, the shifts can be negative!
-            if (local_code_chip_index_ < 0) local_code_chip_index_ += (int)code_length_chips * (abs(local_code_chip_index_) / code_length_chips + 1);
-            local_code_chip_index_ = local_code_chip_index_ % code_length_chips;
-            _result[0][n] = local_code[local_code_chip_index_];
-        }
-
-    // adjacent correlators
-    unsigned int shift_samples = 0;
-    for (current_correlator_tap = 1; current_correlator_tap < num_out_vectors; current_correlator_tap++)
-        {
-            shift_samples += (int)round((shifts_chips[current_correlator_tap] - shifts_chips[current_correlator_tap - 1]) / code_phase_step_chips);
-            memcpy(&_result[current_correlator_tap][0], &_result[0][shift_samples], (num_points - shift_samples) * sizeof(float));
-            memcpy(&_result[current_correlator_tap][num_points - shift_samples], &_result[0][0], shift_samples * sizeof(float));
+            volk_gnsssdr_32f_xn_high_dynamics_resampler_resample_tap(result[tap],
+                local_code,
+                rem_code_phase_chips,
+                code_phase_step_chips,
+                code_phase_rate_step_chips,
+                shifts_chips[tap],
+                code_length_chips,
+                vector_points,
+                num_points);
         }
 }
 
-#endif
-
+#endif /* LV_HAVE_SSE4_1 */
 
 #ifdef LV_HAVE_SSE4_1
-#include <smmintrin.h>
 static inline void volk_gnsssdr_32f_xn_high_dynamics_resampler_32f_xn_u_sse4_1(float** result, const float* local_code, float rem_code_phase_chips, float code_phase_step_chips, float code_phase_rate_step_chips, float* shifts_chips, unsigned int code_length_chips, int num_out_vectors, unsigned int num_points)
 {
-    float** _result = result;
-    const unsigned int quarterPoints = num_points / 4;
-    //    int current_correlator_tap;
-    unsigned int n;
-    unsigned int k;
-    int current_correlator_tap;
-    const __m128 ones = _mm_set1_ps(1.0f);
-    const __m128 fours = _mm_set1_ps(4.0f);
-    const __m128 rem_code_phase_chips_reg = _mm_set_ps1(rem_code_phase_chips);
-    const __m128 code_phase_step_chips_reg = _mm_set_ps1(code_phase_step_chips);
-    const __m128 code_phase_rate_step_chips_reg = _mm_set_ps1(code_phase_rate_step_chips);
-
-    __VOLK_ATTR_ALIGNED(16)
-    int local_code_chip_index[4];
-    int local_code_chip_index_;
-    const __m128i zeros = _mm_setzero_si128();
-    const __m128 code_length_chips_reg_f = _mm_set_ps1((float)code_length_chips);
-    const __m128i code_length_chips_reg_i = _mm_set1_epi32((int)code_length_chips);
-    __m128i local_code_chip_index_reg, aux_i, negatives, i;
-    __m128 aux, aux2, aux3, indexnn, shifts_chips_reg, c, cTrunc, base;
-    __m128 indexn = _mm_set_ps(3.0f, 2.0f, 1.0f, 0.0f);
-
-    shifts_chips_reg = _mm_set_ps1((float)shifts_chips[0]);
-    aux2 = _mm_sub_ps(shifts_chips_reg, rem_code_phase_chips_reg);
-
-    for (n = 0; n < quarterPoints; n++)
-        {
-            aux = _mm_mul_ps(code_phase_step_chips_reg, indexn);
-            indexnn = _mm_mul_ps(indexn, indexn);
-            aux3 = _mm_mul_ps(code_phase_rate_step_chips_reg, indexnn);
-            aux = _mm_add_ps(aux, aux3);
-            aux = _mm_add_ps(aux, aux2);
-            // floor
-            aux = _mm_floor_ps(aux);
-
-            // Correct negative shift
-            c = _mm_div_ps(aux, code_length_chips_reg_f);
-            aux3 = _mm_add_ps(c, ones);
-            i = _mm_cvttps_epi32(aux3);
-            cTrunc = _mm_cvtepi32_ps(i);
-            base = _mm_mul_ps(cTrunc, code_length_chips_reg_f);
-            local_code_chip_index_reg = _mm_cvtps_epi32(_mm_sub_ps(aux, base));
-            negatives = _mm_cmplt_epi32(local_code_chip_index_reg, zeros);
-            aux_i = _mm_and_si128(code_length_chips_reg_i, negatives);
-            local_code_chip_index_reg = _mm_add_epi32(local_code_chip_index_reg, aux_i);
-
-            _mm_store_si128((__m128i*)local_code_chip_index, local_code_chip_index_reg);
-
-            for (k = 0; k < 4; ++k)
-                {
-                    _result[0][n * 4 + k] = local_code[local_code_chip_index[k]];
-                }
-            indexn = _mm_add_ps(indexn, fours);
-        }
-
-    for (n = quarterPoints * 4; n < num_points; n++)
-        {
-            // resample code for first tap
-            local_code_chip_index_ = (int)floor(code_phase_step_chips * (float)n + code_phase_rate_step_chips * (float)(n * n) + shifts_chips[0] - rem_code_phase_chips);
-            // Take into account that in multitap correlators, the shifts can be negative!
-            if (local_code_chip_index_ < 0) local_code_chip_index_ += (int)code_length_chips * (abs(local_code_chip_index_) / code_length_chips + 1);
-            local_code_chip_index_ = local_code_chip_index_ % code_length_chips;
-            _result[0][n] = local_code[local_code_chip_index_];
-        }
-
-    // adjacent correlators
-    unsigned int shift_samples = 0;
-    for (current_correlator_tap = 1; current_correlator_tap < num_out_vectors; current_correlator_tap++)
-        {
-            shift_samples += (int)round((shifts_chips[current_correlator_tap] - shifts_chips[current_correlator_tap - 1]) / code_phase_step_chips);
-            memcpy(&_result[current_correlator_tap][0], &_result[0][shift_samples], (num_points - shift_samples) * sizeof(float));
-            memcpy(&_result[current_correlator_tap][num_points - shift_samples], &_result[0][0], shift_samples * sizeof(float));
-        }
+    volk_gnsssdr_32f_xn_high_dynamics_resampler_32f_xn_a_sse4_1(result, local_code, rem_code_phase_chips, code_phase_step_chips, code_phase_rate_step_chips, shifts_chips, code_length_chips, num_out_vectors, num_points);
 }
-
-#endif
+#endif /* LV_HAVE_SSE4_1 */
 
 
 #ifdef LV_HAVE_AVX
 #include <immintrin.h>
 static inline void volk_gnsssdr_32f_xn_high_dynamics_resampler_32f_xn_a_avx(float** result, const float* local_code, float rem_code_phase_chips, float code_phase_step_chips, float code_phase_rate_step_chips, float* shifts_chips, unsigned int code_length_chips, int num_out_vectors, unsigned int num_points)
 {
-    float** _result = result;
-    const unsigned int avx_iters = num_points / 8;
-    int current_correlator_tap;
-    unsigned int n;
-    unsigned int k;
+    const unsigned int vector_points = num_points / 8 * 8;
     const __m256 eights = _mm256_set1_ps(8.0f);
-    const __m256 ones = _mm256_set1_ps(1.0f);
-    const __m256 rem_code_phase_chips_reg = _mm256_set1_ps(rem_code_phase_chips);
-    const __m256 code_phase_step_chips_reg = _mm256_set1_ps(code_phase_step_chips);
-    const __m256 code_phase_rate_step_chips_reg = _mm256_set1_ps(code_phase_rate_step_chips);
-
-    __VOLK_ATTR_ALIGNED(32)
-    int local_code_chip_index[8];
-    int local_code_chip_index_;
-
+    const __m256 rem = _mm256_set1_ps(rem_code_phase_chips);
+    const __m256 step = _mm256_set1_ps(code_phase_step_chips);
+    const __m256 rate = _mm256_set1_ps(code_phase_rate_step_chips);
+    const __m256 code_length = _mm256_set1_ps((float)code_length_chips);
     const __m256 zeros = _mm256_setzero_ps();
-    const __m256 code_length_chips_reg_f = _mm256_set1_ps((float)code_length_chips);
-    const __m256 n0 = _mm256_set_ps(7.0f, 6.0f, 5.0f, 4.0f, 3.0f, 2.0f, 1.0f, 0.0f);
+    const __m256 first_indices = _mm256_set_ps(7.0f, 6.0f, 5.0f, 4.0f, 3.0f, 2.0f, 1.0f, 0.0f);
+    __VOLK_ATTR_ALIGNED(32) int code_indices[8];
 
-    __m256i local_code_chip_index_reg, i;
-    __m256 aux, aux2, aux3, shifts_chips_reg, c, cTrunc, base, negatives, indexn, indexnn;
-
-    shifts_chips_reg = _mm256_set1_ps((float)shifts_chips[0]);
-    aux2 = _mm256_sub_ps(shifts_chips_reg, rem_code_phase_chips_reg);
-    indexn = n0;
-    for (n = 0; n < avx_iters; n++)
+    for (int tap = 0; tap < num_out_vectors; ++tap)
         {
-            __VOLK_GNSSSDR_PREFETCH_LOCALITY(&_result[0][8 * n + 7], 1, 0);
-            __VOLK_GNSSSDR_PREFETCH_LOCALITY(&local_code_chip_index[8], 1, 3);
-            aux = _mm256_mul_ps(code_phase_step_chips_reg, indexn);
-            indexnn = _mm256_mul_ps(indexn, indexn);
-            aux3 = _mm256_mul_ps(code_phase_rate_step_chips_reg, indexnn);
-            aux = _mm256_add_ps(aux, aux3);
-            aux = _mm256_add_ps(aux, aux2);
-            // floor
-            aux = _mm256_floor_ps(aux);
-
-            // Correct negative shift
-            c = _mm256_div_ps(aux, code_length_chips_reg_f);
-            aux3 = _mm256_add_ps(c, ones);
-            i = _mm256_cvttps_epi32(aux3);
-            cTrunc = _mm256_cvtepi32_ps(i);
-            base = _mm256_mul_ps(cTrunc, code_length_chips_reg_f);
-            local_code_chip_index_reg = _mm256_cvttps_epi32(_mm256_sub_ps(aux, base));
-
-            c = _mm256_cvtepi32_ps(local_code_chip_index_reg);
-            negatives = _mm256_cmp_ps(c, zeros, 0x01);
-            aux3 = _mm256_and_ps(code_length_chips_reg_f, negatives);
-            aux = _mm256_add_ps(c, aux3);
-            local_code_chip_index_reg = _mm256_cvttps_epi32(aux);
-
-            _mm256_store_si256((__m256i*)local_code_chip_index, local_code_chip_index_reg);
-            for (k = 0; k < 8; ++k)
+            const __m256 shift = _mm256_set1_ps(shifts_chips[tap]);
+            __m256 sample_indices = first_indices;
+            for (unsigned int n = 0; n < vector_points; n += 8)
                 {
-                    _result[0][n * 8 + k] = local_code[local_code_chip_index[k]];
+                    __m256 phase = _mm256_mul_ps(step, sample_indices);
+                    phase = _mm256_add_ps(phase, _mm256_mul_ps(rate, _mm256_mul_ps(sample_indices, sample_indices)));
+                    phase = _mm256_add_ps(phase, shift);
+                    phase = _mm256_sub_ps(phase, rem);
+                    phase = _mm256_floor_ps(phase);
+                    const __m256 quotient = _mm256_floor_ps(_mm256_div_ps(phase, code_length));
+                    phase = _mm256_sub_ps(phase, _mm256_mul_ps(quotient, code_length));
+                    const __m256 remainder_too_large = _mm256_cmp_ps(phase, code_length, _CMP_GE_OQ);
+                    const __m256 remainder_negative = _mm256_cmp_ps(phase, zeros, _CMP_LT_OQ);
+                    phase = _mm256_sub_ps(phase, _mm256_and_ps(remainder_too_large, code_length));
+                    phase = _mm256_add_ps(phase, _mm256_and_ps(remainder_negative, code_length));
+                    _mm256_store_si256((__m256i*)code_indices, _mm256_cvttps_epi32(phase));
+
+                    for (unsigned int k = 0; k < 8; ++k)
+                        {
+                            result[tap][n + k] = local_code[code_indices[k]];
+                        }
+                    sample_indices = _mm256_add_ps(sample_indices, eights);
                 }
-            indexn = _mm256_add_ps(indexn, eights);
-        }
 
-    for (n = avx_iters * 8; n < num_points; n++)
-        {
-            // resample code for first tap
-            local_code_chip_index_ = (int)floor(code_phase_step_chips * (float)n + code_phase_rate_step_chips * (float)(n * n) + shifts_chips[0] - rem_code_phase_chips);
-            // Take into account that in multitap correlators, the shifts can be negative!
-            if (local_code_chip_index_ < 0) local_code_chip_index_ += (int)code_length_chips * (abs(local_code_chip_index_) / code_length_chips + 1);
-            local_code_chip_index_ = local_code_chip_index_ % code_length_chips;
-            _result[0][n] = local_code[local_code_chip_index_];
-        }
-
-    // adjacent correlators
-    unsigned int shift_samples = 0;
-    for (current_correlator_tap = 1; current_correlator_tap < num_out_vectors; current_correlator_tap++)
-        {
-            shift_samples += (int)round((shifts_chips[current_correlator_tap] - shifts_chips[current_correlator_tap - 1]) / code_phase_step_chips);
-            memcpy(&_result[current_correlator_tap][0], &_result[0][shift_samples], (num_points - shift_samples) * sizeof(float));
-            memcpy(&_result[current_correlator_tap][num_points - shift_samples], &_result[0][0], shift_samples * sizeof(float));
+            volk_gnsssdr_32f_xn_high_dynamics_resampler_resample_tap(result[tap],
+                local_code,
+                rem_code_phase_chips,
+                code_phase_step_chips,
+                code_phase_rate_step_chips,
+                shifts_chips[tap],
+                code_length_chips,
+                vector_points,
+                num_points);
         }
 }
 
-#endif
-
+#endif /* LV_HAVE_AVX */
 
 #ifdef LV_HAVE_AVX
-#include <immintrin.h>
 static inline void volk_gnsssdr_32f_xn_high_dynamics_resampler_32f_xn_u_avx(float** result, const float* local_code, float rem_code_phase_chips, float code_phase_step_chips, float code_phase_rate_step_chips, float* shifts_chips, unsigned int code_length_chips, int num_out_vectors, unsigned int num_points)
 {
-    float** _result = result;
-    const unsigned int avx_iters = num_points / 8;
-    int current_correlator_tap;
-    unsigned int n;
-    unsigned int k;
-    const __m256 eights = _mm256_set1_ps(8.0f);
-    const __m256 ones = _mm256_set1_ps(1.0f);
-    const __m256 rem_code_phase_chips_reg = _mm256_set1_ps(rem_code_phase_chips);
-    const __m256 code_phase_step_chips_reg = _mm256_set1_ps(code_phase_step_chips);
-    const __m256 code_phase_rate_step_chips_reg = _mm256_set1_ps(code_phase_rate_step_chips);
-
-    __VOLK_ATTR_ALIGNED(32)
-    int local_code_chip_index[8];
-    int local_code_chip_index_;
-
-    const __m256 zeros = _mm256_setzero_ps();
-    const __m256 code_length_chips_reg_f = _mm256_set1_ps((float)code_length_chips);
-    const __m256 n0 = _mm256_set_ps(7.0f, 6.0f, 5.0f, 4.0f, 3.0f, 2.0f, 1.0f, 0.0f);
-
-    __m256i local_code_chip_index_reg, i;
-    __m256 aux, aux2, aux3, shifts_chips_reg, c, cTrunc, base, negatives, indexn, indexnn;
-
-    shifts_chips_reg = _mm256_set1_ps((float)shifts_chips[0]);
-    aux2 = _mm256_sub_ps(shifts_chips_reg, rem_code_phase_chips_reg);
-    indexn = n0;
-    for (n = 0; n < avx_iters; n++)
-        {
-            __VOLK_GNSSSDR_PREFETCH_LOCALITY(&_result[0][8 * n + 7], 1, 0);
-            __VOLK_GNSSSDR_PREFETCH_LOCALITY(&local_code_chip_index[8], 1, 3);
-            aux = _mm256_mul_ps(code_phase_step_chips_reg, indexn);
-            indexnn = _mm256_mul_ps(indexn, indexn);
-            aux3 = _mm256_mul_ps(code_phase_rate_step_chips_reg, indexnn);
-            aux = _mm256_add_ps(aux, aux3);
-            aux = _mm256_add_ps(aux, aux2);
-            // floor
-            aux = _mm256_floor_ps(aux);
-
-            // Correct negative shift
-            c = _mm256_div_ps(aux, code_length_chips_reg_f);
-            aux3 = _mm256_add_ps(c, ones);
-            i = _mm256_cvttps_epi32(aux3);
-            cTrunc = _mm256_cvtepi32_ps(i);
-            base = _mm256_mul_ps(cTrunc, code_length_chips_reg_f);
-            local_code_chip_index_reg = _mm256_cvttps_epi32(_mm256_sub_ps(aux, base));
-
-            c = _mm256_cvtepi32_ps(local_code_chip_index_reg);
-            negatives = _mm256_cmp_ps(c, zeros, 0x01);
-            aux3 = _mm256_and_ps(code_length_chips_reg_f, negatives);
-            aux = _mm256_add_ps(c, aux3);
-            local_code_chip_index_reg = _mm256_cvttps_epi32(aux);
-
-            _mm256_store_si256((__m256i*)local_code_chip_index, local_code_chip_index_reg);
-            for (k = 0; k < 8; ++k)
-                {
-                    _result[0][n * 8 + k] = local_code[local_code_chip_index[k]];
-                }
-            indexn = _mm256_add_ps(indexn, eights);
-        }
-
-    for (n = avx_iters * 8; n < num_points; n++)
-        {
-            // resample code for first tap
-            local_code_chip_index_ = (int)floor(code_phase_step_chips * (float)n + code_phase_rate_step_chips * (float)(n * n) + shifts_chips[0] - rem_code_phase_chips);
-            // Take into account that in multitap correlators, the shifts can be negative!
-            if (local_code_chip_index_ < 0) local_code_chip_index_ += (int)code_length_chips * (abs(local_code_chip_index_) / code_length_chips + 1);
-            local_code_chip_index_ = local_code_chip_index_ % code_length_chips;
-            _result[0][n] = local_code[local_code_chip_index_];
-        }
-
-    // adjacent correlators
-    unsigned int shift_samples = 0;
-    for (current_correlator_tap = 1; current_correlator_tap < num_out_vectors; current_correlator_tap++)
-        {
-            shift_samples += (int)round((shifts_chips[current_correlator_tap] - shifts_chips[current_correlator_tap - 1]) / code_phase_step_chips);
-            memcpy(&_result[current_correlator_tap][0], &_result[0][shift_samples], (num_points - shift_samples) * sizeof(float));
-            memcpy(&_result[current_correlator_tap][num_points - shift_samples], &_result[0][0], shift_samples * sizeof(float));
-        }
+    volk_gnsssdr_32f_xn_high_dynamics_resampler_32f_xn_a_avx(result, local_code, rem_code_phase_chips, code_phase_step_chips, code_phase_rate_step_chips, shifts_chips, code_length_chips, num_out_vectors, num_points);
 }
-
-#endif
+#endif /* LV_HAVE_AVX */
 //
 //
 // #ifdef LV_HAVE_NEON

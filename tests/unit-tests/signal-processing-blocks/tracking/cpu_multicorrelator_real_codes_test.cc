@@ -22,10 +22,13 @@
 #include <gtest/gtest.h>
 #include <volk_gnsssdr/volk_gnsssdr_alloc.h>
 #include <chrono>
+#include <cmath>
 #include <complex>
 #include <cstdint>
 #include <random>
 #include <thread>
+#include <vector>
+#include <volk_gnsssdr/volk_gnsssdr.h>
 
 #if USE_GLOG_AND_GFLAGS
 #include <gflags/gflags.h>
@@ -36,6 +39,64 @@ DEFINE_int32(cpu_multicorrelator_real_codes_max_threads_test, 12, "Number of max
 ABSL_FLAG(int32_t, cpu_multicorrelator_real_codes_iterations_test, 100, "Number of averaged iterations in CPU multicorrelator test timing test");
 ABSL_FLAG(int32_t, cpu_multicorrelator_real_codes_max_threads_test, 12, "Number of maximum concurrent correlators in CPU multicorrelator test timing test");
 #endif
+
+
+namespace
+{
+void expect_high_dynamics_resampler_matches_phase_oracle(float rem_code_phase_chips,
+    float code_phase_step_chips,
+    float code_phase_rate_step_chips,
+    std::vector<float>& shifts_chips,
+    unsigned int num_points)
+{
+    constexpr unsigned int code_length_chips = GPS_L1_CA_CODE_LENGTH_CHIPS;
+    std::vector<float> local_code(code_length_chips);
+    for (unsigned int chip = 0; chip < code_length_chips; ++chip)
+        {
+            local_code[chip] = static_cast<float>(chip);
+        }
+
+    std::vector<std::vector<float>> outputs(shifts_chips.size(), std::vector<float>(num_points));
+    std::vector<float*> output_pointers(shifts_chips.size());
+    for (std::size_t tap = 0; tap < outputs.size(); ++tap)
+        {
+            output_pointers[tap] = outputs[tap].data();
+        }
+
+    volk_gnsssdr_32f_xn_high_dynamics_resampler_32f_xn(output_pointers.data(),
+        local_code.data(),
+        rem_code_phase_chips,
+        code_phase_step_chips,
+        code_phase_rate_step_chips,
+        shifts_chips.data(),
+        code_length_chips,
+        static_cast<int>(shifts_chips.size()),
+        num_points);
+
+    for (std::size_t tap = 0; tap < shifts_chips.size(); ++tap)
+        {
+            for (unsigned int n = 0; n < num_points; ++n)
+                {
+                    // This independent scalar oracle evaluates each requested tap
+                    // directly on the same per-sample phase trajectory.
+                    const float sample_index = static_cast<float>(n);
+                    const float squared_sample_index = sample_index * sample_index;
+                    const float phase_chips = code_phase_step_chips * sample_index +
+                                              code_phase_rate_step_chips * squared_sample_index +
+                                              shifts_chips[tap] - rem_code_phase_chips;
+                    const std::int64_t chip_index = static_cast<std::int64_t>(std::floor(phase_chips));
+                    const std::int64_t code_length = static_cast<std::int64_t>(code_length_chips);
+                    std::int64_t expected_index = chip_index % code_length;
+                    if (expected_index < 0)
+                        {
+                            expected_index += code_length;
+                        }
+                    EXPECT_EQ(local_code[static_cast<std::size_t>(expected_index)], outputs[tap][n])
+                        << "tap=" << tap << " sample=" << n << " rem=" << rem_code_phase_chips;
+                }
+        }
+}
+}  // namespace
 
 
 void run_correlator_cpu_real_codes(Cpu_Multicorrelator_Real_Codes* correlator,
@@ -58,6 +119,100 @@ void run_correlator_cpu_real_codes(Cpu_Multicorrelator_Real_Codes* correlator,
                 d_rem_code_phase_chips,
                 d_code_phase_rate_step_chips,
                 correlation_size);
+        }
+}
+
+
+TEST(CpuMulticorrelatorRealCodesTest, HighDynamicsResamplerUsesFractionalTapOffsets)
+{
+    const float code_phase_step_chips = 1.023e6F / 4.0e6F;
+    std::vector<float> shifts_chips{-0.15F, 0.0F, 0.15F};
+
+    // Sweep the starting phase across one chip. The 259-sample length also
+    // exercises the SIMD scalar tail on this kernel's vector implementations.
+    for (int phase_step = 0; phase_step <= 64; ++phase_step)
+        {
+            const float rem_code_phase_chips = static_cast<float>(phase_step) / 64.0F;
+            expect_high_dynamics_resampler_matches_phase_oracle(rem_code_phase_chips,
+                code_phase_step_chips,
+                0.0F,
+                shifts_chips,
+                259);
+        }
+}
+
+
+TEST(CpuMulticorrelatorRealCodesTest, HighDynamicsResamplerPreservesTapOrderAndRate)
+{
+    const float code_phase_step_chips = 1.023e6F / 4.0e6F;
+    const float code_phase_rate_step_chips = 4.0e-6F;
+    std::vector<float> shifts_chips{2046.15F, -2046.15F, -2046.15F, 0.0F, 2046.15F};
+
+    // Repeated and descending offsets cover tap-order independence, equal-tap
+    // reproducibility, nonzero code acceleration, and multi-period wrapping.
+    expect_high_dynamics_resampler_matches_phase_oracle(0.37F,
+        code_phase_step_chips,
+        code_phase_rate_step_chips,
+        shifts_chips,
+        267);
+}
+
+
+TEST(CpuMulticorrelatorRealCodesTest, HighDynamicsResamplerLongTailDoesNotOverflowSampleSquare)
+{
+    constexpr unsigned int code_length_chips = GPS_L1_CA_CODE_LENGTH_CHIPS;
+    constexpr unsigned int num_points = 65539;
+    constexpr unsigned int first_tail_sample = 65536;
+    const float rem_code_phase_chips = 0.34375F;  // 11 / 32
+    const float code_phase_step_chips = 0.25F;
+    const float code_phase_rate_step_chips = 1.0F / 1073741824.0F;  // 2^-30
+    std::vector<float> shifts_chips{-0.125F, 0.0F, 0.125F};
+
+    std::vector<float> local_code(code_length_chips);
+    for (unsigned int chip = 0; chip < code_length_chips; ++chip)
+        {
+            local_code[chip] = static_cast<float>(chip);
+        }
+    std::vector<std::vector<float>> outputs(shifts_chips.size(), std::vector<float>(num_points));
+    std::vector<float*> output_pointers(shifts_chips.size());
+    for (std::size_t tap = 0; tap < outputs.size(); ++tap)
+        {
+            output_pointers[tap] = outputs[tap].data();
+        }
+
+    volk_gnsssdr_32f_xn_high_dynamics_resampler_32f_xn(output_pointers.data(),
+        local_code.data(),
+        rem_code_phase_chips,
+        code_phase_step_chips,
+        code_phase_rate_step_chips,
+        shifts_chips.data(),
+        code_length_chips,
+        static_cast<int>(shifts_chips.size()),
+        num_points);
+
+    // All supported SIMD widths consume 65,536 samples in full vectors here.
+    // At n=65,536, uint32_t n*n wraps to zero instead of preserving the 4-chip
+    // acceleration term. These binary-exact parameters keep the tail checks
+    // away from chip boundaries despite compiler contraction differences.
+    for (std::size_t tap = 0; tap < shifts_chips.size(); ++tap)
+        {
+            for (unsigned int n = first_tail_sample; n < num_points; ++n)
+                {
+                    const double sample_index = static_cast<double>(n);
+                    const double phase_chips = static_cast<double>(code_phase_step_chips) * sample_index +
+                                               static_cast<double>(code_phase_rate_step_chips) * sample_index * sample_index +
+                                               static_cast<double>(shifts_chips[tap]) -
+                                               static_cast<double>(rem_code_phase_chips);
+                    const std::int64_t chip_index = static_cast<std::int64_t>(std::floor(phase_chips));
+                    const std::int64_t code_length = static_cast<std::int64_t>(code_length_chips);
+                    std::int64_t expected_index = chip_index % code_length;
+                    if (expected_index < 0)
+                        {
+                            expected_index += code_length;
+                        }
+                    EXPECT_EQ(local_code[static_cast<std::size_t>(expected_index)], outputs[tap][n])
+                        << "tap=" << tap << " sample=" << n;
+                }
         }
 }
 
